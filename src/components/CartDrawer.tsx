@@ -16,6 +16,7 @@ import {
   Banknote,
   Smartphone,
   Info,
+  AlertCircle,
 } from 'lucide-react';
 import type { BrownieProduct } from '../data/brownies';
 
@@ -59,23 +60,6 @@ interface CartDrawerProps {
 type DrawerStep = 'cart' | 'checkout' | 'success';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const ORDER_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
-
-function generateDemoOrderId(): string {
-  const bytes = new Uint8Array(6);
-  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
-    window.crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
-  }
-  let code = '';
-  for (let i = 0; i < 6; i++) {
-    code += ORDER_ALPHABET[bytes[i] % ORDER_ALPHABET.length];
-  }
-  return `DEMO-BB-${code}`;
-}
 
 export function CartDrawer({
   isOpen,
@@ -90,6 +74,7 @@ export function CartDrawer({
   const [customerEmail, setCustomerEmail] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<DemoPaymentMethod>('UPI');
   const [errors, setErrors] = useState<{ name?: string; email?: string }>({});
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [confirmedOrder, setConfirmedOrder] =
     useState<DemoConfirmedOrder | null>(null);
@@ -105,6 +90,7 @@ export function CartDrawer({
 
   const handleProceedToCheckout = () => {
     setErrors({});
+    setSubmitError(null);
     setStep('checkout');
   };
 
@@ -132,41 +118,57 @@ export function CartDrawer({
     }
 
     setIsSubmitting(true);
+    setSubmitError(null);
 
-    // Simulated portfolio demo checkout — no real database write, payment, or email sent
-    await new Promise((resolve) => window.setTimeout(resolve, 420));
+    try {
+      const response = await fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: trimmedName,
+          customerEmail: trimmedEmail,
+          paymentMethod,
+          items: items.map((item) => ({
+            productId: item.product.id,
+            boxLabel: item.boxLabel,
+            quantity: item.quantity,
+          })),
+        }),
+      });
 
-    const simulatedOrder: DemoConfirmedOrder = {
-      orderId: generateDemoOrderId(),
-      customerName: trimmedName,
-      customerEmail: trimmedEmail,
-      items: items.map((item) => ({
-        productId: item.product.id,
-        name: item.product.name,
-        boxLabel: item.boxLabel,
-        quantity: item.quantity,
-        unitPriceInr: item.unitPriceInr,
-        subtotalInr: item.unitPriceInr * item.quantity,
-      })),
-      totalCount: totalItemCount,
-      grandTotal,
-      paymentMethod,
-      createdAt: new Date().toISOString(),
-    };
+      const payload = (await response.json().catch(() => null)) as {
+        order?: DemoConfirmedOrder;
+        error?: string;
+      } | null;
 
-    setConfirmedOrder(simulatedOrder);
-    setStep('success');
-    setCustomerName('');
-    setCustomerEmail('');
-    setErrors({});
-    setIsSubmitting(false);
-    onClearCart();
+      if (!response.ok || !payload?.order) {
+        setSubmitError(
+          payload?.error ||
+            'Unable to complete the demo checkout right now. Please try again.',
+        );
+        return;
+      }
+
+      setConfirmedOrder(payload.order);
+      setStep('success');
+      setCustomerName('');
+      setCustomerEmail('');
+      setErrors({});
+      onClearCart();
+    } catch {
+      setSubmitError(
+        'Network error while contacting the server. Please try again.',
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleClose = () => {
     if (isSubmitting) return;
     setStep('cart');
     setErrors({});
+    setSubmitError(null);
     setConfirmedOrder(null);
     onClose();
   };
@@ -387,6 +389,19 @@ export function CartDrawer({
                   transition={{ duration: 0.22 }}
                   className="space-y-5"
                 >
+                  {submitError && (
+                    <div
+                      role="alert"
+                      className="p-4 rounded-2xl bg-red-50 border border-red-300 text-red-900 text-xs font-medium flex items-start gap-2.5 leading-relaxed"
+                    >
+                      <AlertCircle
+                        className="w-4 h-4 text-red-700 shrink-0 mt-0.5"
+                        aria-hidden="true"
+                      />
+                      <span>{submitError}</span>
+                    </div>
+                  )}
+
                   {/* Demo Customer Details (Full Name + Email Address ONLY) */}
                   <div className="space-y-4">
                     <div>

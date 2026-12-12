@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { createClient } from '@supabase/supabase-js';
 import { Resend } from 'resend';
 
@@ -32,13 +32,18 @@ const PACK_MULTIPLIERS: Record<string, number> = {
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ORDER_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 
-function generateServerOrderId(): string {
+function isDemoModeEnabled(): boolean {
+  // Fail-safe default: public deployments remain in demo mode unless DEMO_MODE="false" is explicitly set.
+  return process.env.DEMO_MODE?.trim().toLowerCase() !== 'false';
+}
+
+function generateServerOrderId(isDemo: boolean): string {
   const bytes = crypto.randomBytes(6);
   let code = '';
   for (let i = 0; i < 6; i++) {
     code += ORDER_ALPHABET[bytes[i] % ORDER_ALPHABET.length];
   }
-  return `BB-${code}`;
+  return isDemo ? `DEMO-BB-${code}` : `BB-${code}`;
 }
 
 function escapeHtml(value: string): string {
@@ -69,7 +74,7 @@ interface ValidatedOrderItem {
   subtotalInr: number;
 }
 
-function getMissingCredentials(): string[] {
+function getMissingLiveCredentials(): string[] {
   const missing: string[] = [];
   if (!process.env.SUPABASE_URL?.trim()) missing.push('SUPABASE_URL');
   if (!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
@@ -142,110 +147,42 @@ function buildEmailHtml(params: {
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '64kb' }));
 
-  app.get('/api/health', async (_req: Request, res: Response) => {
-    const envVars = {
-      SUPABASE_URL: Boolean(process.env.SUPABASE_URL?.trim()),
-      SUPABASE_SERVICE_ROLE_KEY: Boolean(
-        process.env.SUPABASE_SERVICE_ROLE_KEY?.trim(),
-      ),
-      RESEND_API_KEY: Boolean(process.env.RESEND_API_KEY?.trim()),
-      RESEND_FROM_EMAIL: Boolean(process.env.RESEND_FROM_EMAIL?.trim()),
-      SHOP_OWNER_EMAIL: Boolean(process.env.SHOP_OWNER_EMAIL?.trim()),
-    };
+  // Baseline security headers compatible with iframe preview & public hosting
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
 
-    const missing = getMissingCredentials();
-    let supabaseConnected = false;
-    let supabaseError: string | null = null;
-
-    if (envVars.SUPABASE_URL && envVars.SUPABASE_SERVICE_ROLE_KEY) {
-      try {
-        const rawUrl = process.env.SUPABASE_URL!.trim();
-        if (!/^https?:\/\/.+/.test(rawUrl)) {
-          supabaseError = 'SUPABASE_URL must start with https:// or http://';
-        } else {
-          const supabase = createClient(
-            rawUrl,
-            process.env.SUPABASE_SERVICE_ROLE_KEY!.trim(),
-            { auth: { persistSession: false, autoRefreshToken: false } },
-          );
-          const { error, status, statusText } = await supabase
-            .from('orders')
-            .select('order_id')
-            .limit(1);
-          if (error) {
-            supabaseError =
-              [error.code, error.message, error.hint, status ? `HTTP ${status} ${statusText}` : '']
-                .filter(Boolean)
-                .join(' — ') || 'Unknown Supabase error';
-          } else {
-            supabaseConnected = true;
-          }
-        }
-      } catch (err) {
-        supabaseError =
-          err instanceof Error ? err.message : 'Supabase connection error.';
-      }
-    } else {
-      supabaseError = 'Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY.';
-    }
-
-    const fromRaw = process.env.RESEND_FROM_EMAIL?.trim() || '';
-    const ownerRaw = process.env.SHOP_OWNER_EMAIL?.trim() || '';
-    const fromEmailValid =
-      !fromRaw ||
-      /^[^\s@]+@[^\s@]+\.[^\s@]+$|<[^\s@]+@[^\s@]+\.[^\s@]+>$/.test(fromRaw);
-    const ownerEmailValid = EMAIL_REGEX.test(ownerRaw);
-
-    let resendApiReachable = false;
-    let resendNote: string | null = null;
-    if (envVars.RESEND_API_KEY) {
-      try {
-        const resend = new Resend(process.env.RESEND_API_KEY!.trim());
-        const domainsRes = await resend.domains.list();
-        if (!domainsRes.error) {
-          resendApiReachable = true;
-        } else if (
-          domainsRes.error.name === 'restricted_api_key' ||
-          /sending/i.test(domainsRes.error.message)
-        ) {
-          // Send-only Resend API keys are valid for sending even when domains.list() is restricted
-          resendApiReachable = true;
-          resendNote = 'Send-only Resend API key detected.';
-        } else {
-          resendNote = domainsRes.error.message;
-        }
-      } catch (err) {
-        resendNote =
-          err instanceof Error ? err.message : 'Unable to reach Resend API.';
-      }
-    }
-
+  // Safe public health check — never exposes secrets or private order data
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const demoMode = isDemoModeEnabled();
     res.json({
       ok: true,
-      configured: missing.length === 0 && supabaseConnected && ownerEmailValid,
-      envVars,
-      missingCredentials: missing,
-      supabaseConnected,
-      supabaseError,
-      emailConfig: {
-        resendKeyPresent: envVars.RESEND_API_KEY,
-        resendFromPresent: envVars.RESEND_FROM_EMAIL,
-        fromEmailValid,
-        ownerEmailPresent: envVars.SHOP_OWNER_EMAIL,
-        ownerEmailValid,
-        resendApiReachable,
-        resendNote,
-      },
+      demoMode,
+      databaseWritesDisabled: demoMode,
+      emailSendingDisabled: demoMode,
     });
   });
 
+  // Block any unauthorized attempts to read order/admin endpoints
+  app.get('/api/orders', (_req: Request, res: Response) => {
+    res.status(403).json({ error: 'Access to order records is restricted.' });
+  });
+  app.all(['/api/admin', '/api/admin/*'], (_req: Request, res: Response) => {
+    res.status(403).json({ error: 'Admin endpoints are restricted.' });
+  });
+
   app.post('/api/orders', async (req: Request, res: Response) => {
+    const demoMode = isDemoModeEnabled();
     const body = req.body as {
       customerName?: unknown;
       customerEmail?: unknown;
+      paymentMethod?: unknown;
       items?: unknown;
     } | null;
 
@@ -287,6 +224,11 @@ async function startServer() {
       });
       return;
     }
+
+    const selectedPayment =
+      body.paymentMethod === 'Cash' || body.paymentMethod === 'UPI'
+        ? body.paymentMethod
+        : 'UPI';
 
     // 2. Validate & Authoritatively Recompute Ordered Items on Server
     if (!Array.isArray(body.items) || body.items.length === 0 || body.items.length > 50) {
@@ -338,13 +280,34 @@ async function startServer() {
 
     const totalCount = validatedItems.reduce((sum, i) => sum + i.quantity, 0);
     const totalAmount = validatedItems.reduce((sum, i) => sum + i.subtotalInr, 0);
+    const createdAt = new Date().toISOString();
 
-    // 3. Verify Server Credentials (never fake success if unconfigured)
-    const missing = getMissingCredentials();
+    // 3. DEMO MODE: Never insert into Supabase, never send Resend emails, never persist PII
+    if (demoMode) {
+      const demoOrderId = generateServerOrderId(true);
+      res.status(201).json({
+        demoMode: true,
+        order: {
+          orderId: demoOrderId,
+          customerName,
+          customerEmail,
+          items: validatedItems,
+          totalCount,
+          grandTotal: totalAmount,
+          paymentMethod: selectedPayment,
+          orderStatus: 'demo-confirmed',
+          createdAt,
+        },
+        emailNotificationsSent: false,
+      });
+      return;
+    }
+
+    // 4. LIVE MODE (only when DEMO_MODE="false" explicitly): Verify Credentials
+    const missing = getMissingLiveCredentials();
     if (missing.length > 0) {
       res.status(503).json({
-        error: `Order backend is not fully configured yet. Missing server environment variables: ${missing.join(', ')}. See SUPABASE_RESEND_SETUP.md to finish setup.`,
-        missingCredentials: missing,
+        error: 'Order service credentials are not configured on the server.',
       });
       return;
     }
@@ -359,19 +322,18 @@ async function startServer() {
 
     if (!EMAIL_REGEX.test(shopOwnerEmail)) {
       res.status(503).json({
-        error: 'Server SHOP_OWNER_EMAIL configuration is invalid.',
+        error: 'Server shop email configuration is invalid.',
       });
       return;
     }
 
-    // 4. Persist Order in Supabase with Server-Generated Unique Order ID
+    // 5. Persist Live Order in Supabase
     const supabase = createClient(supabaseUrl, supabaseServiceKey, {
       auth: { persistSession: false, autoRefreshToken: false },
     });
 
-    const paymentMethod = 'Pay at Stall (Cash / UPI)';
+    const paymentMethodLabel = `Pay at Stall (${selectedPayment})`;
     const orderStatus = 'confirmed';
-    const createdAt = new Date().toISOString();
 
     let savedRow: {
       order_id: string;
@@ -387,7 +349,7 @@ async function startServer() {
     let lastDbErrorMessage = 'Unable to save order to database.';
 
     for (let attempt = 0; attempt < 3; attempt++) {
-      const orderId = generateServerOrderId();
+      const orderId = generateServerOrderId(false);
       const { data, error } = await supabase
         .from('orders')
         .insert({
@@ -397,7 +359,7 @@ async function startServer() {
           items: validatedItems,
           total_count: totalCount,
           total_amount: totalAmount,
-          payment_method: paymentMethod,
+          payment_method: paymentMethodLabel,
           order_status: orderStatus,
           created_at: createdAt,
         })
@@ -412,7 +374,6 @@ async function startServer() {
       }
 
       if (error?.code === '23505') {
-        // Unique Order ID collision — retry with a fresh random ID
         continue;
       }
 
@@ -428,12 +389,12 @@ async function startServer() {
       return;
     }
 
-    // 5. Send Confirmation Email to Customer & Notification Email to Shop Owner via Resend
+    // 6. Send Confirmation Emails via Resend
     const resend = new Resend(resendApiKey);
 
     const customerHtml = buildEmailHtml({
       heading: 'Your BrownieBox Order is Confirmed',
-      intro: `Hi ${customerName}, thank you for ordering from BrownieBox! Show your Order ID below at our stall and pay via Cash or UPI on pickup.`,
+      intro: `Hi ${customerName}, thank you for ordering from BrownieBox! Show your Order ID below at our stall and pay via ${selectedPayment} on pickup.`,
       orderId: savedRow.order_id,
       customerName: savedRow.customer_name,
       customerEmail: savedRow.customer_email,
@@ -474,12 +435,8 @@ async function startServer() {
     const ownerEmailOk =
       ownerMailResult.status === 'fulfilled' && !ownerMailResult.value.error;
 
-    const emailWarning =
-      !customerEmailOk || !ownerEmailOk
-        ? 'Your order is saved in our system, though confirmation email delivery encountered an issue.'
-        : undefined;
-
     res.status(201).json({
+      demoMode: false,
       order: {
         orderId: savedRow.order_id,
         customerName: savedRow.customer_name,
@@ -487,12 +444,11 @@ async function startServer() {
         items: validatedItems,
         totalCount: savedRow.total_count,
         grandTotal: savedRow.total_amount,
-        paymentMethod: savedRow.payment_method,
+        paymentMethod: selectedPayment,
         orderStatus: savedRow.order_status,
         createdAt: savedRow.created_at,
       },
       emailNotificationsSent: customerEmailOk && ownerEmailOk,
-      emailWarning,
     });
   });
 
@@ -500,7 +456,7 @@ async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('*splat', (_req: Request, res: Response) => {
+    app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
@@ -511,7 +467,7 @@ async function startServer() {
     });
     app.use(vite.middlewares);
 
-    app.get('*splat', async (req: Request, res: Response, next) => {
+    app.get('*', async (req: Request, res: Response, next: NextFunction) => {
       try {
         const indexPath = path.resolve(process.cwd(), 'index.html');
         let html = fs.readFileSync(indexPath, 'utf-8');
@@ -525,7 +481,9 @@ async function startServer() {
 
   const port = Number(process.env.PORT) || 3000;
   app.listen(port, '0.0.0.0', () => {
-    console.log(`BrownieBox server listening on http://0.0.0.0:${port}`);
+    console.log(
+      `BrownieBox server listening on http://0.0.0.0:${port} (DEMO_MODE=${isDemoModeEnabled()})`,
+    );
   });
 }
 
