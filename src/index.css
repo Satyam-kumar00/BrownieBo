@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+
+  --color-cocoa-950: #1D0D07;
+  --color-cocoa-900: #2D150E;
+  --color-cocoa-800: #422015;
+  --color-cocoa-700: #5D2E1E;
+  --color-cocoa-500: #8D5B4C;
+
+  --color-blush-200: #F5B4C9;
+  --color-blush-100: #FAD7E3;
+  --color-blush-50: #FDF0F5;
+
+  --color-cream-50: #FFF9F2;
+  --color-cream-100: #FFF2E3;
+  --color-cream-200: #F6E3CE;
+
+  --color-foil-gold: #D49B54;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.hero-grid-pattern {
+  background-color: #F6B6CB;
+  background-image:
+    linear-gradient(to right, rgba(255, 249, 242, 0.24) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 249, 242, 0.24) 1px, transparent 1px);
+  background-size: 46px 46px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}

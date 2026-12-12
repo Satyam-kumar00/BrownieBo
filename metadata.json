@@ -1,0 +1,6 @@
+{
+  "name": "BROWNIEBOX — Artisanal Belgian Chocolate Brownies",
+  "description": "Luxury small-batch chocolate brownie brand crafting classic, walnut, molten fudge, Oreo, and double chocolate brownie boxes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
